@@ -13,8 +13,8 @@ echo "Building frontend bundle..."
 )
 
 rm -rf backend/cmd/zentflow/webui
-mkdir -p backend/cmd/zentflow/webdist
-cp -r frontend/dist/* backend/cmd/zentflow/webdist/
+mkdir -p backend/cmd/zentflow/webui
+cp -r frontend/dist/* backend/cmd/zentflow/webui/
 
 for GOARCH_TARGET in amd64 arm64; do
   echo "Building Linux ${GOARCH_TARGET} binary..."
