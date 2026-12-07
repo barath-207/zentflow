@@ -1,0 +1,78 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version to package (for example 2.0.0)
+        required: true
+        default: 2.0.0
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build release assets
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: backend/go.mod
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Install Android SDK
+        run: sdkmanager "platforms;android-35" "build-tools;35.0.0"
+      - name: Resolve version
+        id: version
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+          else
+            VERSION="${{ inputs.version }}"
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+      - name: Build Linux AMD64 and ARM64
+        run: ./scripts/build-linux.sh "${{ steps.version.outputs.version }}" dist
+      - name: Build Android debug APK
+        working-directory: android
+        run: gradle --no-daemon assembleDebug
+      - name: Prepare web bundle
+        run: |
+          cd frontend
+          npm install --no-audit --no-fund
+          npm run build
+          cd ..
+          mkdir -p dist
+          tar -czf "dist/zentflow-${{ steps.version.outputs.version }}-web.tar.gz" -C frontend dist
+      - name: Collect Android APK
+        run: |
+          mkdir -p dist
+          cp android/app/build/outputs/apk/debug/*.apk "dist/ZentFlow-${{ steps.version.outputs.version }}-android-debug.apk"
+      - name: Generate checksums
+        run: |
+          cd dist
+          sha256sum *.tar.gz *.apk > SHA256SUMS.txt
+      - name: Publish draft GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_type == 'tag' && github.ref_name || format('v{0}', steps.version.outputs.version) }}
+          name: ZentFlow ${{ steps.version.outputs.version }}
+          draft: true
+          prerelease: true
+          generate_release_notes: true
+          files: |
+            dist/*.tar.gz
+            dist/*.apk
+            dist/SHA256SUMS.txt
