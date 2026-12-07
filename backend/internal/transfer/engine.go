@@ -22,7 +22,6 @@ import (
 	"github.com/barath-207/zentflow/backend/internal/devices"
 	"github.com/barath-207/zentflow/backend/internal/events"
 	"github.com/barath-207/zentflow/backend/internal/protocol"
-	"github.com/barath-207/zentflow/backend/internal/security"
 	"github.com/barath-207/zentflow/backend/internal/storage"
 	"github.com/google/uuid"
 )
