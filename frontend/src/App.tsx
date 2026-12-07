@@ -1,14 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
-  CheckCircle2,
   ChevronRight,
-  Clock,
-  Cpu,
-  Download,
-  FileText,
   FolderUp,
-  Globe,
   HardDrive,
   Laptop,
   Pause,
@@ -19,17 +13,15 @@ import {
   RotateCcw,
   Send,
   Settings as SettingsIcon,
-  Shield,
   ShieldCheck,
   Smartphone,
-  Trash2,
   Upload,
   Wifi,
   X,
   XCircle,
 } from 'lucide-react';
 
-interface DeviceInfo {
+export interface DeviceInfo {
   device_id: string;
   device_name: string;
   platform: string;
@@ -42,7 +34,7 @@ interface DeviceInfo {
   last_seen: string;
 }
 
-interface DiscoveryStatus {
+export interface DiscoveryStatus {
   running: boolean;
   multicast_active: boolean;
   broadcast_active: boolean;
@@ -53,7 +45,7 @@ interface DiscoveryStatus {
   last_error?: string;
 }
 
-interface SelfResponse {
+export interface SelfResponse {
   device: DeviceInfo;
   discovery: DiscoveryStatus;
   download_dir: string;
@@ -62,7 +54,7 @@ interface SelfResponse {
   max_concurrency: number;
 }
 
-interface PairingSession {
+export interface PairingSession {
   session_id: string;
   requester_id: string;
   requester_name: string;
@@ -74,7 +66,7 @@ interface PairingSession {
   expires_at: string;
 }
 
-interface QRPairingPayload {
+export interface QRPairingPayload {
   protocol_version: string;
   device_id: string;
   device_name: string;
@@ -85,7 +77,7 @@ interface QRPairingPayload {
   expires_at_unix: number;
 }
 
-interface FileManifestItem {
+export interface FileManifestItem {
   file_id: string;
   relative_path: string;
   name: string;
@@ -95,7 +87,7 @@ interface FileManifestItem {
   completed?: boolean;
 }
 
-interface TransferRecord {
+export interface TransferRecord {
   transfer_id: string;
   direction: 'send' | 'receive';
   peer_id: string;
@@ -117,9 +109,9 @@ interface TransferRecord {
   updated_at: string;
 }
 
-type TabKey = 'dashboard' | 'devices' | 'transfers' | 'settings';
+export type TabKey = 'dashboard' | 'devices' | 'transfers' | 'settings';
 
-function formatBytes(bytes: number): string {
+export function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
   const units = ['B', 'KB', 'MB', 'GB', 'TB'];
   const idx = Math.min(units.length - 1, Math.floor(Math.log(bytes) / Math.log(1024)));
@@ -127,17 +119,34 @@ function formatBytes(bytes: number): string {
   return `${val >= 100 || idx === 0 ? val.toFixed(0) : val.toFixed(1)} ${units[idx]}`;
 }
 
-function formatSpeed(bps: number): string {
+export function formatSpeed(bps: number): string {
   if (!Number.isFinite(bps) || bps <= 0) return '0 B/s';
   return `${formatBytes(bps)}/s`;
 }
 
-function formatETA(sec: number): string {
+export function formatETA(sec: number): string {
   if (!Number.isFinite(sec) || sec <= 0) return '—';
   if (sec < 60) return `${Math.ceil(sec)}s`;
   const m = Math.floor(sec / 60);
   const s = Math.ceil(sec % 60);
   return `${m}m ${s}s`;
+}
+
+export function computeTransferPercent(tx: TransferRecord): number {
+  if (tx.state === 'completed') return 100;
+  if (!Number.isFinite(tx.total_bytes) || tx.total_bytes <= 0) return 0;
+  return Math.max(0, Math.min(100, Math.round((tx.transferred_bytes / tx.total_bytes) * 100)));
+}
+
+export function upsertTransferList(prev: TransferRecord[], incoming: TransferRecord): TransferRecord[] {
+  if (!incoming?.transfer_id) return prev;
+  const idx = prev.findIndex((item) => item.transfer_id === incoming.transfer_id);
+  if (idx >= 0) {
+    const updated = [...prev];
+    updated[idx] = incoming;
+    return updated;
+  }
+  return [incoming, ...prev];
 }
 
 export default function App() {
@@ -164,6 +173,7 @@ export default function App() {
   const [textSnippet, setTextSnippet] = useState('');
   const [sending, setSending] = useState(false);
   const [isDragging, setIsDragging] = useState(false);
+  const [transferFilter, setTransferFilter] = useState<'all' | 'active' | 'completed' | 'failed'>('all');
 
   // Settings form state
   const [deviceNameInput, setDeviceNameInput] = useState('');
@@ -174,6 +184,7 @@ export default function App() {
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const folderInputRef = useRef<HTMLInputElement>(null);
+  const dragCounterRef = useRef(0);
 
   const apiBase = useMemo(() => '', []);
 
@@ -264,17 +275,7 @@ export default function App() {
           msg.type === 'transfer.failed'
         ) {
           const rec: TransferRecord = msg.payload;
-          if (rec?.transfer_id) {
-            setTransfers((prev) => {
-              const idx = prev.findIndex((x) => x.transfer_id === rec.transfer_id);
-              if (idx >= 0) {
-                const copy = [...prev];
-                copy[idx] = rec;
-                return copy;
-              }
-              return [rec, ...prev];
-            });
-          }
+          setTransfers((prev) => upsertTransferList(prev, rec));
         } else if (msg.type === 'pairing.requested') {
           const sess: PairingSession = msg.payload;
           if (sess?.session_id) {
@@ -403,63 +404,76 @@ export default function App() {
     }
   };
 
-  const addSelectedFiles = (fileList: FileList | null) => {
-    if (!fileList || fileList.length === 0) return;
+  const addSelectedFiles = useCallback((fileList: FileList | File[] | null) => {
+    if (!fileList) return;
     const arr = Array.from(fileList);
+    if (arr.length === 0) return;
     setQueuedFiles((prev) => [...prev, ...arr]);
-  };
+  }, []);
+
+  const removeQueuedFile = useCallback((index: number) => {
+    setQueuedFiles((prev) => prev.filter((_, idx) => idx !== index));
+  }, []);
+
+  const startTransferWithFiles = useCallback(
+    async (filesToSend: File[], textToSend: string, targetPeer?: string, targetAddrOverride?: string) => {
+      if (filesToSend.length === 0 && !textToSend.trim()) {
+        notifyError('Select at least one file or enter text to send');
+        return;
+      }
+      const chosenPeerId = targetPeer ?? selectedPeerId;
+      const targetDev = devices.find((d) => d.device_id === chosenPeerId);
+      const resolvedAddr =
+        (targetAddrOverride ?? manualPeerAddr).trim() ||
+        (targetDev?.primary_ip ? `${targetDev.primary_ip}:${targetDev.port || 45820}` : '');
+
+      if (!resolvedAddr && !chosenPeerId) {
+        notifyError('Choose a target device or enter an IP:Port address');
+        return;
+      }
+
+      setSending(true);
+      try {
+        const form = new FormData();
+        form.append('peer_id', chosenPeerId || targetDev?.device_id || '');
+        if (resolvedAddr) form.append('peer_addr', resolvedAddr);
+        if (textToSend.trim() && filesToSend.length === 0) {
+          form.append('kind', 'text');
+          form.append('text_content', textToSend.trim());
+        } else {
+          form.append('kind', 'file');
+          for (const f of filesToSend) {
+            const rel = (f as File & { webkitRelativePath?: string }).webkitRelativePath || f.name;
+            form.append('files', f, rel);
+          }
+        }
+
+        const res = await fetch(`${apiBase}/api/v1/transfers/upload`, {
+          method: 'POST',
+          body: form,
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          notifyError(data.error || 'Failed to initiate transfer');
+          return;
+        }
+        setQueuedFiles([]);
+        setTextSnippet('');
+        notifySuccess(`Transfer ${data.transfer_id} started`);
+        setActiveTab('transfers');
+        refreshAll();
+      } catch (err) {
+        notifyError(err instanceof Error ? err.message : 'Transfer error');
+      } finally {
+        setSending(false);
+      }
+    },
+    [apiBase, devices, manualPeerAddr, notifyError, notifySuccess, refreshAll, selectedPeerId]
+  );
 
   const handleStartTransfer = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (queuedFiles.length === 0 && !textSnippet.trim()) {
-      notifyError('Select at least one file or enter text to send');
-      return;
-    }
-    const targetDev = devices.find((d) => d.device_id === selectedPeerId);
-    const resolvedAddr =
-      manualPeerAddr.trim() ||
-      (targetDev?.primary_ip ? `${targetDev.primary_ip}:${targetDev.port || 45820}` : '');
-
-    if (!resolvedAddr && !selectedPeerId) {
-      notifyError('Choose a target device or enter an IP:Port address');
-      return;
-    }
-
-    setSending(true);
-    try {
-      const form = new FormData();
-      form.append('peer_id', selectedPeerId || targetDev?.device_id || '');
-      if (resolvedAddr) form.append('peer_addr', resolvedAddr);
-      if (textSnippet.trim() && queuedFiles.length === 0) {
-        form.append('kind', 'text');
-        form.append('text_content', textSnippet.trim());
-      } else {
-        form.append('kind', 'file');
-        for (const f of queuedFiles) {
-          const rel = (f as File & { webkitRelativePath?: string }).webkitRelativePath || f.name;
-          form.append('files', f, rel);
-        }
-      }
-
-      const res = await fetch(`${apiBase}/api/v1/transfers/upload`, {
-        method: 'POST',
-        body: form,
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        notifyError(data.error || 'Failed to initiate transfer');
-        return;
-      }
-      setQueuedFiles([]);
-      setTextSnippet('');
-      notifySuccess(`Transfer ${data.transfer_id} started`);
-      setActiveTab('transfers');
-      refreshAll();
-    } catch (err) {
-      notifyError(err instanceof Error ? err.message : 'Transfer error');
-    } finally {
-      setSending(false);
-    }
+    await startTransferWithFiles(queuedFiles, textSnippet);
   };
 
   const handleTransferAction = async (id: string, action: 'accept' | 'pause' | 'resume' | 'retry' | 'cancel') => {
@@ -503,9 +517,48 @@ export default function App() {
   const activeTransfers = transfers.filter((t) =>
     ['queued', 'connecting', 'awaiting_approval', 'transferring', 'paused', 'verifying'].includes(t.state)
   );
+  const filteredTransfers = transfers.filter((tx) => {
+    if (transferFilter === 'active') {
+      return ['queued', 'connecting', 'awaiting_approval', 'transferring', 'paused', 'verifying'].includes(tx.state);
+    }
+    if (transferFilter === 'completed') return tx.state === 'completed';
+    if (transferFilter === 'failed') return tx.state === 'failed' || tx.state === 'cancelled';
+    return true;
+  });
+
+  const queuedTotalBytes = queuedFiles.reduce((acc, f) => acc + f.size, 0);
 
   return (
-    <div className="min-h-screen bg-[#09090b] text-[#fafafa] flex flex-col">
+    <div
+      data-testid="zentflow-shell"
+      onDragEnter={(e) => {
+        if (e.dataTransfer?.types?.includes('Files')) {
+          dragCounterRef.current += 1;
+          setIsDragging(true);
+        }
+      }}
+      onDragLeave={() => {
+        dragCounterRef.current = Math.max(0, dragCounterRef.current - 1);
+        if (dragCounterRef.current === 0) {
+          setIsDragging(false);
+        }
+      }}
+      onDragOver={(e) => {
+        if (e.dataTransfer?.types?.includes('Files')) {
+          e.preventDefault();
+        }
+      }}
+      onDrop={(e) => {
+        if (e.dataTransfer?.files && e.dataTransfer.files.length > 0 && activeTab !== 'transfers') {
+          e.preventDefault();
+          dragCounterRef.current = 0;
+          setIsDragging(false);
+          addSelectedFiles(e.dataTransfer.files);
+          setActiveTab('transfers');
+        }
+      }}
+      className="min-h-screen bg-[#09090b] text-[#fafafa] flex flex-col"
+    >
       {/* Top Bar */}
       <header className="sticky top-0 z-30 border-b border-[#27272a] bg-[#09090b]/90 backdrop-blur-md">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 h-14 flex items-center justify-between gap-4">
@@ -547,6 +600,7 @@ export default function App() {
 
           <div className="flex items-center gap-2 shrink-0">
             <span
+              data-testid="live-status-badge"
               className={`inline-flex items-center gap-1.5 text-xs font-mono px-2.5 py-1 rounded-full border ${
                 wsConnected
                   ? 'border-[#10b981]/30 bg-[#10b981]/10 text-[#10b981]'
@@ -695,7 +749,7 @@ export default function App() {
                 ) : (
                   <div className="space-y-3">
                     {transfers.slice(0, 6).map((tx) => {
-                      const pct = tx.total_bytes > 0 ? Math.min(100, Math.round((tx.transferred_bytes / tx.total_bytes) * 100)) : 0;
+                      const pct = computeTransferPercent(tx);
                       return (
                         <div
                           key={tx.transfer_id}
@@ -719,7 +773,7 @@ export default function App() {
                           <div className="w-full h-1.5 rounded-full bg-[#18181b] overflow-hidden">
                             <div
                               className="h-full bg-[#3b82f6] transition-all duration-200"
-                              style={{ width: `${tx.state === 'completed' ? 100 : pct}%` }}
+                              style={{ width: `${pct}%` }}
                             />
                           </div>
                           <div className="flex items-center justify-between text-[11px] font-mono text-[#a1a1aa]">
@@ -727,7 +781,9 @@ export default function App() {
                               {formatBytes(tx.transferred_bytes)} / {formatBytes(tx.total_bytes)} ({pct}%)
                             </span>
                             <span>
-                              {tx.state === 'transferring' ? `${formatSpeed(tx.current_speed_bps)} · ETA ${formatETA(tx.eta_seconds)}` : formatSpeed(tx.average_speed_bps)}
+                              {tx.state === 'transferring'
+                                ? `${formatSpeed(tx.current_speed_bps)} · ETA ${formatETA(tx.eta_seconds)}`
+                                : formatSpeed(tx.average_speed_bps)}
                             </span>
                           </div>
                         </div>
@@ -896,8 +952,11 @@ export default function App() {
               <h2 className="text-base font-semibold mb-4">Send Files or Text</h2>
               <form onSubmit={handleStartTransfer} className="space-y-4">
                 <div>
-                  <label className="block text-xs font-medium text-[#a1a1aa] mb-1">Target Device</label>
+                  <label htmlFor="target-peer-select" className="block text-xs font-medium text-[#a1a1aa] mb-1">
+                    Target Device
+                  </label>
                   <select
+                    id="target-peer-select"
                     value={selectedPeerId}
                     onChange={(e) => setSelectedPeerId(e.target.value)}
                     className="w-full rounded-md border border-[#27272a] bg-[#09090b] px-3 py-2 text-xs text-white"
@@ -912,8 +971,11 @@ export default function App() {
                 </div>
 
                 <div>
-                  <label className="block text-xs font-medium text-[#a1a1aa] mb-1">Or Direct IP:Port</label>
+                  <label htmlFor="manual-peer-addr" className="block text-xs font-medium text-[#a1a1aa] mb-1">
+                    Or Direct IP:Port
+                  </label>
                   <input
+                    id="manual-peer-addr"
                     type="text"
                     value={manualPeerAddr}
                     onChange={(e) => setManualPeerAddr(e.target.value)}
@@ -923,13 +985,30 @@ export default function App() {
                 </div>
 
                 <div
-                  onDragOver={(e) => {
+                  data-testid="dropzone"
+                  onDragEnter={(e) => {
                     e.preventDefault();
+                    e.stopPropagation();
+                    dragCounterRef.current += 1;
                     setIsDragging(true);
                   }}
-                  onDragLeave={() => setIsDragging(false)}
+                  onDragLeave={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    dragCounterRef.current = Math.max(0, dragCounterRef.current - 1);
+                    if (dragCounterRef.current === 0) {
+                      setIsDragging(false);
+                    }
+                  }}
+                  onDragOver={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setIsDragging(true);
+                  }}
                   onDrop={(e) => {
                     e.preventDefault();
+                    e.stopPropagation();
+                    dragCounterRef.current = 0;
                     setIsDragging(false);
                     addSelectedFiles(e.dataTransfer.files);
                   }}
@@ -939,6 +1018,9 @@ export default function App() {
                 >
                   <Upload className="w-5 h-5 text-[#a1a1aa] mx-auto mb-1.5" />
                   <p className="text-xs text-[#e4e4e7]">Drag & drop files here</p>
+                  <p className="text-[11px] text-[#71717a] mt-0.5">
+                    {isDragging ? 'Release to queue files' : 'Chunked SHA-256 streaming'}
+                  </p>
                   <div className="mt-3 flex flex-wrap justify-center gap-2">
                     <button
                       type="button"
@@ -957,6 +1039,7 @@ export default function App() {
                   </div>
                   <input
                     ref={fileInputRef}
+                    data-testid="file-input"
                     type="file"
                     multiple
                     className="hidden"
@@ -964,6 +1047,7 @@ export default function App() {
                   />
                   <input
                     ref={folderInputRef}
+                    data-testid="folder-input"
                     type="file"
                     multiple
                     // @ts-expect-error webkitdirectory is standard in Chromium/WebKit
@@ -974,22 +1058,41 @@ export default function App() {
                 </div>
 
                 {queuedFiles.length > 0 && (
-                  <div className="space-y-1.5 max-h-36 overflow-y-auto">
-                    {queuedFiles.map((f, idx) => (
-                      <div
-                        key={`${f.name}-${idx}`}
-                        className="flex items-center justify-between text-xs bg-[#09090b] border border-[#27272a] rounded px-2.5 py-1.5"
-                      >
-                        <span className="truncate font-mono">{f.name}</span>
-                        <span className="text-[#71717a] ml-2 shrink-0">{formatBytes(f.size)}</span>
-                      </div>
-                    ))}
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between text-[11px] font-mono text-[#a1a1aa]">
+                      <span>{queuedFiles.length} queued</span>
+                      <span>{formatBytes(queuedTotalBytes)}</span>
+                    </div>
+                    <div className="space-y-1.5 max-h-36 overflow-y-auto">
+                      {queuedFiles.map((f, idx) => (
+                        <div
+                          key={`${f.name}-${idx}`}
+                          className="flex items-center justify-between text-xs bg-[#09090b] border border-[#27272a] rounded px-2.5 py-1.5"
+                        >
+                          <span className="truncate font-mono">{f.name}</span>
+                          <div className="flex items-center gap-2 shrink-0 ml-2">
+                            <span className="text-[#71717a]">{formatBytes(f.size)}</span>
+                            <button
+                              type="button"
+                              aria-label={`Remove ${f.name}`}
+                              onClick={() => removeQueuedFile(idx)}
+                              className="text-[#71717a] hover:text-[#fca5a5]"
+                            >
+                              <X className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
                   </div>
                 )}
 
                 <div>
-                  <label className="block text-xs font-medium text-[#a1a1aa] mb-1">Optional Text Note</label>
+                  <label htmlFor="text-snippet-input" className="block text-xs font-medium text-[#a1a1aa] mb-1">
+                    Optional Text Note
+                  </label>
                   <textarea
+                    id="text-snippet-input"
                     rows={2}
                     value={textSnippet}
                     onChange={(e) => setTextSnippet(e.target.value)}
@@ -1010,16 +1113,41 @@ export default function App() {
 
             {/* Transfer Queue */}
             <section className="lg:col-span-2 rounded-xl border border-[#27272a] bg-[#111113] p-5 space-y-4">
-              <h2 className="text-base font-semibold">Transfer Queue & History</h2>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h2 className="text-base font-semibold">Transfer Queue & History</h2>
+                <div className="flex items-center gap-1" role="group" aria-label="Transfer filter">
+                  {(
+                    [
+                      { id: 'all', label: 'All' },
+                      { id: 'active', label: 'Active' },
+                      { id: 'completed', label: 'Completed' },
+                      { id: 'failed', label: 'Failed' },
+                    ] as const
+                  ).map((flt) => (
+                    <button
+                      key={flt.id}
+                      type="button"
+                      onClick={() => setTransferFilter(flt.id)}
+                      className={`px-2.5 py-1 rounded text-xs font-medium ${
+                        transferFilter === flt.id
+                          ? 'bg-[#27272a] text-white'
+                          : 'text-[#a1a1aa] hover:text-white hover:bg-[#18181b]'
+                      }`}
+                    >
+                      {flt.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
 
-              {transfers.length === 0 ? (
+              {filteredTransfers.length === 0 ? (
                 <div className="border border-dashed border-[#27272a] rounded-lg p-8 text-center text-xs text-[#71717a]">
                   No active or historical transfers.
                 </div>
               ) : (
                 <div className="space-y-3">
-                  {transfers.map((tx) => {
-                    const pct = tx.total_bytes > 0 ? Math.min(100, Math.round((tx.transferred_bytes / tx.total_bytes) * 100)) : 0;
+                  {filteredTransfers.map((tx) => {
+                    const pct = computeTransferPercent(tx);
                     return (
                       <div key={tx.transfer_id} className="p-4 rounded-lg border border-[#27272a] bg-[#09090b] space-y-2.5">
                         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1089,7 +1217,7 @@ export default function App() {
                             className={`h-full transition-all duration-200 ${
                               tx.state === 'failed' ? 'bg-[#ef4444]' : 'bg-[#3b82f6]'
                             }`}
-                            style={{ width: `${tx.state === 'completed' ? 100 : pct}%` }}
+                            style={{ width: `${pct}%` }}
                           />
                         </div>
 
