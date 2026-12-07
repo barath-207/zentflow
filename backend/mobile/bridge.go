@@ -23,12 +23,12 @@ import (
 
 // MobileNode owns the embedded Go engine lifecycle for Android.
 type MobileNode struct {
-	mu      sync.Mutex
-	running bool
-	cancel  context.CancelFunc
-	cfg     *config.Config
-	http    *http.Server
-	listener net.Listener
+	mu        sync.Mutex
+	running   bool
+	cancel    context.CancelFunc
+	cfg       *config.Config
+	http      *http.Server
+	listener  net.Listener
 	discovery *discovery.Service
 }
 
