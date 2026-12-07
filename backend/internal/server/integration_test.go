@@ -41,6 +41,10 @@ func spawnTestNode(t *testing.T, name string) *testNode {
 		t.Fatal(err)
 	}
 	cfg.DeviceName = name
+	cfg.DownloadDir = filepath.Join(dir, "downloads")
+	if err := os.MkdirAll(cfg.DownloadDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	cfg.AutoAcceptTrusted = true
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
