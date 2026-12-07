@@ -3,32 +3,18 @@
 @tailwind utilities;
 
 :root {
-  --bg-canvas: #0a0a0a;
-  --bg-card: #191919;
-  --bg-surface-secondary: #1a1c20;
-  --border-hairline: #212327;
-  --text-primary: #ffffff;
-  --text-secondary: #dadbdf;
-  --text-muted: #7d8187;
-  --accent-orange: #ff7a17;
-  --accent-purple: #7c3aed;
-  --accent-twilight: #c4b5fd;
-  --accent-blue: #a0c3ec;
+  color-scheme: dark;
 }
 
-* {
-  box-sizing: border-box;
-}
-
-html, body {
+body {
+  background-color: #09090b;
+  color: #fafafa;
+  font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
   margin: 0;
   padding: 0;
-  background-color: var(--bg-canvas);
-  color: var(--text-primary);
-  font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-  overflow-x: hidden;
+  -webkit-font-smoothing: antialiased;
 }
 
-.tabular-nums {
-  font-variant-numeric: tabular-nums;
+code, pre, .font-mono {
+  font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
