@@ -8,7 +8,7 @@ mkdir -p "${OUT_DIR}"
 echo "Building frontend bundle..."
 (
   cd frontend
-  npm ci
+  npm install --no-audit --no-fund
   npm run build
 )
 
