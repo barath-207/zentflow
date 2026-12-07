@@ -98,11 +98,11 @@ func StartNode(dataDir, downloadDir, deviceName string, port int) (string, error
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	node := &MobileNode{
-		running: true,
-		cancel: cancel,
-		cfg: cfg,
-		http: httpServer,
-		listener: listener,
+		running:   true,
+		cancel:    cancel,
+		cfg:       cfg,
+		http:      httpServer,
+		listener:  listener,
 		discovery: disc,
 	}
 	globalNode = node
