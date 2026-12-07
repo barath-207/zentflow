@@ -4,9 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"sync"
+	"time"
 
 	"github.com/barath-207/zentflow/backend/internal/config"
 	"github.com/barath-207/zentflow/backend/internal/devices"
@@ -18,12 +21,15 @@ import (
 	"github.com/barath-207/zentflow/backend/internal/transfer"
 )
 
-// MobileNode wraps the ZentFlow Go engine for Android/gomobile embedding.
+// MobileNode owns the embedded Go engine lifecycle for Android.
 type MobileNode struct {
 	mu      sync.Mutex
 	running bool
 	cancel  context.CancelFunc
 	cfg     *config.Config
+	http    *http.Server
+	listener net.Listener
+	discovery *discovery.Service
 }
 
 var (
@@ -31,7 +37,7 @@ var (
 	globalNode *MobileNode
 )
 
-// StartNode initializes and starts the ZentFlow Go node inside Android app storage.
+// StartNode starts the same HTTP API and transfer engine used by the desktop binary.
 func StartNode(dataDir, downloadDir, deviceName string, port int) (string, error) {
 	globalMu.Lock()
 	defer globalMu.Unlock()
@@ -39,7 +45,6 @@ func StartNode(dataDir, downloadDir, deviceName string, port int) (string, error
 	if globalNode != nil && globalNode.running {
 		return fmt.Sprintf("http://127.0.0.1:%d", globalNode.cfg.Port), nil
 	}
-
 	if dataDir == "" {
 		dataDir = filepath.Join(os.TempDir(), "zentflow-android")
 	}
@@ -53,65 +58,117 @@ func StartNode(dataDir, downloadDir, deviceName string, port int) (string, error
 	}
 	if downloadDir != "" {
 		cfg.DownloadDir = downloadDir
-		_ = os.MkdirAll(downloadDir, 0o755)
+	}
+	if err := os.MkdirAll(cfg.DownloadDir, 0o700); err != nil {
+		return "", fmt.Errorf("create download directory: %w", err)
 	}
 	if port > 0 {
 		cfg.Port = port
 	}
-	_ = cfg.Save()
+	if err := cfg.Save(); err != nil {
+		return "", fmt.Errorf("save configuration: %w", err)
+	}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	reg := devices.NewRegistry(cfg.DataDir)
+	hub := events.NewHub(100 * time.Millisecond)
+	reg := devices.NewRegistry(cfg.DeviceID, cfg.DataDir, hub)
 	disc := discovery.NewService(cfg, reg)
-	hub := events.NewHub()
 	pair := pairing.NewManager(cfg, reg, hub)
-	store := storage.NewManager(cfg.DataDir)
+	store, err := storage.NewManager(cfg.DataDir, cfg.BufferSize)
+	if err != nil {
+		return "", fmt.Errorf("initialize storage: %w", err)
+	}
 	tx := transfer.NewEngine(cfg, reg, store, hub)
 
+	ctx, cancel := context.WithCancel(context.Background())
 	if err := disc.Start(ctx); err != nil {
 		cancel()
-		return "", err
+		return "", fmt.Errorf("start discovery: %w", err)
 	}
 
 	srv := server.New(cfg, reg, disc, pair, tx, hub, nil)
-	go func() {
-		addr := fmt.Sprintf("%s:%d", cfg.ListenAddr, cfg.Port)
-		_ = srv.ListenAndServe(addr)
-	}()
-
-	globalNode = &MobileNode{
-		running: true,
-		cancel:  cancel,
-		cfg:     cfg,
+	addr := fmt.Sprintf("%s:%d", cfg.ListenAddr, cfg.Port)
+	listener, err := net.Listen("tcp", addr)
+	if err != nil {
+		disc.Stop()
+		cancel()
+		return "", fmt.Errorf("listen on %s: %w", addr, err)
 	}
+	httpServer := &http.Server{
+		Handler:           srv.Handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+	node := &MobileNode{
+		running: true,
+		cancel: cancel,
+		cfg: cfg,
+		http: httpServer,
+		listener: listener,
+		discovery: disc,
+	}
+	globalNode = node
+	go func() {
+		if serveErr := httpServer.Serve(listener); serveErr != nil && serveErr != http.ErrServerClosed {
+			node.mu.Lock()
+			node.running = false
+			node.mu.Unlock()
+		}
+	}()
+	go func() {
+		<-ctx.Done()
+		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer shutdownCancel()
+		_ = httpServer.Shutdown(shutdownCtx)
+	}()
 	return fmt.Sprintf("http://127.0.0.1:%d", cfg.Port), nil
 }
 
-// StopNode gracefully shuts down the embedded Go node.
+// StopNode gracefully stops the embedded HTTP server and LAN discovery workers.
 func StopNode() {
 	globalMu.Lock()
-	defer globalMu.Unlock()
-	if globalNode != nil {
-		if globalNode.cancel != nil {
-			globalNode.cancel()
-		}
-		globalNode.running = false
-		globalNode = nil
+	node := globalNode
+	globalNode = nil
+	globalMu.Unlock()
+	if node == nil {
+		return
+	}
+	node.mu.Lock()
+	node.running = false
+	node.mu.Unlock()
+	if node.cancel != nil {
+		node.cancel()
+	}
+	if node.http != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = node.http.Shutdown(ctx)
+		cancel()
+	}
+	if node.discovery != nil {
+		node.discovery.Stop()
+	}
+	if node.listener != nil {
+		_ = node.listener.Close()
 	}
 }
 
-// StatusJSON returns JSON status of the mobile node.
+// StatusJSON returns a safe status snapshot for the Android host.
 func StatusJSON() string {
 	globalMu.Lock()
-	defer globalMu.Unlock()
-	if globalNode == nil || !globalNode.running {
+	node := globalNode
+	globalMu.Unlock()
+	if node == nil {
+		return `{"running":false}`
+	}
+	node.mu.Lock()
+	running := node.running
+	node.mu.Unlock()
+	if !running {
 		return `{"running":false}`
 	}
 	b, _ := json.Marshal(map[string]interface{}{
-		"running":     true,
-		"device_id":   globalNode.cfg.DeviceID,
-		"device_name": globalNode.cfg.DeviceName,
-		"port":        globalNode.cfg.Port,
+		"running": true,
+		"device_id": node.cfg.DeviceID,
+		"device_name": node.cfg.DeviceName,
+		"port": node.cfg.Port,
 	})
 	return string(b)
 }
