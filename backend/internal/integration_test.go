@@ -8,7 +8,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -63,11 +62,14 @@ func newTestNode(t *testing.T, name string, autoAccept bool) *testNode {
 	cfg.AutoAcceptTrusted = autoAccept
 	cfg.MaxConcurrency = 3
 
-	reg := devices.NewRegistry(dataDir)
+	hub := events.NewHub(100 * time.Millisecond)
+	reg := devices.NewRegistry(cfg.DeviceID, dataDir, hub)
 	disc := discovery.NewService(cfg, reg)
-	hub := events.NewHub()
 	pair := pairing.NewManager(cfg, reg, hub)
-	store := storage.NewManager(dataDir)
+	store, err := storage.NewManager(dataDir, cfg.BufferSize)
+	if err != nil {
+		t.Fatal(err)
+	}
 	tx := transfer.NewEngine(cfg, reg, store, hub)
 	srv := server.New(cfg, reg, disc, pair, tx, hub, nil)
 	httpSrv := httptest.NewServer(srv.Handler())
