@@ -12,7 +12,7 @@ echo "Building frontend bundle..."
   npm run build
 )
 
-rm -rf backend/cmd/zentflow/webdist
+rm -rf backend/cmd/zentflow/webui
 mkdir -p backend/cmd/zentflow/webdist
 cp -r frontend/dist/* backend/cmd/zentflow/webdist/
 
