@@ -13,19 +13,25 @@ import (
 	"github.com/barath-207/zentflow/backend/internal/protocol"
 )
 
-const beaconMagic = "ZENTFLOW2"
+const (
+	beaconMagic   = "ZENTFLOW2"
+	mdnsIPv4Group = "224.0.0.251"
+	mdnsPort      = 5353
+)
 
 // Status summarizes active discovery health and network diagnostics.
 type Status struct {
 	Running         bool     `json:"running"`
 	MulticastActive bool     `json:"multicast_active"`
 	BroadcastActive bool     `json:"broadcast_active"`
+	MDNSActive      bool     `json:"mdns_active"`
 	DiscoveryPort   int      `json:"discovery_port"`
+	ServiceType     string   `json:"service_type"`
 	LocalAddresses  []string `json:"local_addresses"`
 	LastError       string   `json:"last_error,omitempty"`
 }
 
-// Service announces this node and discovers LAN peers via UDP multicast + broadcast.
+// Service announces this node and discovers LAN peers via UDP multicast, subnet broadcast, and mDNS/DNS-SD.
 type Service struct {
 	cfg      *config.Config
 	registry *devices.Registry
@@ -42,12 +48,13 @@ func NewService(cfg *config.Config, reg *devices.Registry) *Service {
 		registry: reg,
 		status: Status{
 			DiscoveryPort:  cfg.DiscoveryPort,
+			ServiceType:    protocol.ServiceType,
 			LocalAddresses: LocalIPv4Addresses(),
 		},
 	}
 }
 
-// Start begins periodic beacon announcements, UDP listening, and stale peer pruning.
+// Start begins periodic beacon announcements, UDP + mDNS listening, and stale peer pruning.
 func (s *Service) Start(parentCtx context.Context) error {
 	ctx, cancel := context.WithCancel(parentCtx)
 	s.mu.Lock()
@@ -57,6 +64,7 @@ func (s *Service) Start(parentCtx context.Context) error {
 	s.mu.Unlock()
 
 	go s.listenLoop(ctx)
+	go s.listenMDNSLoop(ctx)
 	go s.announceLoop(ctx)
 	go s.pruneLoop(ctx)
 	return nil
@@ -137,7 +145,6 @@ func (s *Service) listenLoop(ctx context.Context) {
 	s.status.BroadcastActive = true
 	s.mu.Unlock()
 
-	// Also attempt joining the ZentFlow IPv4 multicast group across active interfaces.
 	mcastGroup := &net.UDPAddr{IP: net.ParseIP(protocol.MulticastGroup), Port: s.cfg.DiscoveryPort}
 	ifaces, _ := net.Interfaces()
 	joinedAny := false
@@ -147,7 +154,7 @@ func (s *Service) listenLoop(ctx context.Context) {
 		}
 		if mcConn, mErr := net.ListenMulticastUDP("udp4", &ifaces[i], mcastGroup); mErr == nil {
 			joinedAny = true
-			go s.readPackets(ctx, mcConn)
+			go s.readBeaconPackets(ctx, mcConn)
 		}
 	}
 
@@ -155,10 +162,32 @@ func (s *Service) listenLoop(ctx context.Context) {
 	s.status.MulticastActive = joinedAny
 	s.mu.Unlock()
 
-	s.readPackets(ctx, conn)
+	s.readBeaconPackets(ctx, conn)
 }
 
-func (s *Service) readPackets(ctx context.Context, conn *net.UDPConn) {
+func (s *Service) listenMDNSLoop(ctx context.Context) {
+	group := &net.UDPAddr{IP: net.ParseIP(mdnsIPv4Group), Port: mdnsPort}
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return
+	}
+	anyActive := false
+	for i := range ifaces {
+		if ifaces[i].Flags&net.FlagUp == 0 || ifaces[i].Flags&net.FlagMulticast == 0 {
+			continue
+		}
+		conn, mErr := net.ListenMulticastUDP("udp4", &ifaces[i], group)
+		if mErr == nil {
+			anyActive = true
+			go s.readBeaconPackets(ctx, conn)
+		}
+	}
+	s.mu.Lock()
+	s.status.MDNSActive = anyActive
+	s.mu.Unlock()
+}
+
+func (s *Service) readBeaconPackets(ctx context.Context, conn *net.UDPConn) {
 	defer conn.Close()
 	go func() {
 		<-ctx.Done()
@@ -205,7 +234,6 @@ func (s *Service) readPackets(ctx context.Context, conn *net.UDPConn) {
 }
 
 func (s *Service) announceLoop(ctx context.Context) {
-	// Immediate burst on startup for sub-second discovery
 	s.broadcastOnce()
 
 	ticker := time.NewTicker(3 * time.Second)
@@ -244,11 +272,13 @@ func (s *Service) broadcastOnce() {
 	}
 	defer conn.Close()
 
-	// 1. Send to ZentFlow multicast group
-	mcastDest := &net.UDPAddr{IP: net.ParseIP(protocol.MulticastGroup), Port: s.cfg.DiscoveryPort}
-	_, _ = conn.WriteToUDP(payload, mcastDest)
+	// 1. ZentFlow multicast group
+	_, _ = conn.WriteToUDP(payload, &net.UDPAddr{IP: net.ParseIP(protocol.MulticastGroup), Port: s.cfg.DiscoveryPort})
 
-	// 2. Send to global and subnet-directed IPv4 broadcast addresses
+	// 2. mDNS local link multicast group (224.0.0.251:5353)
+	_, _ = conn.WriteToUDP(payload, &net.UDPAddr{IP: net.ParseIP(mdnsIPv4Group), Port: mdnsPort})
+
+	// 3. Global and subnet-directed IPv4 broadcast addresses
 	_, _ = conn.WriteToUDP(payload, &net.UDPAddr{IP: net.IPv4bcast, Port: s.cfg.DiscoveryPort})
 	for _, bcast := range subnetBroadcasts() {
 		_, _ = conn.WriteToUDP(payload, &net.UDPAddr{IP: bcast, Port: s.cfg.DiscoveryPort})

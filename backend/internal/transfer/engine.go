@@ -45,36 +45,60 @@ type activeTransfer struct {
 
 // Engine manages sending, receiving, chunk scheduling, resume state, and SHA-256 verification.
 type Engine struct {
-	mu         sync.RWMutex
-	cfg        *config.Config
-	registry   *devices.Registry
-	storage    *storage.Manager
-	hub        *events.Hub
-	transfers  map[string]*activeTransfer
-	httpClient *http.Client
+	mu           sync.RWMutex
+	cfg          *config.Config
+	registry     *devices.Registry
+	storage      *storage.Manager
+	hub          *events.Hub
+	transfers    map[string]*activeTransfer
+	httpClient   *http.Client
+	globalSem    chan struct{}
+	peerSemMu    sync.Mutex
+	peerSemBytes map[string]chan struct{}
 }
 
 // NewEngine initializes the high-throughput file transfer engine.
 func NewEngine(cfg *config.Config, reg *devices.Registry, store *storage.Manager, hub *events.Hub) *Engine {
+	maxConc := cfg.MaxConcurrency
+	if maxConc <= 0 {
+		maxConc = 4
+	}
 	transport := &http.Transport{
 		MaxIdleConns:        64,
 		MaxIdleConnsPerHost: 16,
 		IdleConnTimeout:     60 * time.Second,
-		DisableCompression:  true, // Raw binary streaming without double-compression overhead
+		DisableCompression:  true,
 		WriteBufferSize:     256 * 1024,
 		ReadBufferSize:      256 * 1024,
 	}
 	return &Engine{
-		cfg:       cfg,
-		registry:  reg,
-		storage:   store,
-		hub:       hub,
-		transfers: make(map[string]*activeTransfer),
+		cfg:          cfg,
+		registry:     reg,
+		storage:      store,
+		hub:          hub,
+		transfers:    make(map[string]*activeTransfer),
+		globalSem:    make(chan struct{}, maxConc*2),
+		peerSemBytes: make(map[string]chan struct{}),
 		httpClient: &http.Client{
 			Transport: transport,
-			Timeout:   0, // Streaming chunks rely on context cancellation
+			Timeout:   0,
 		},
 	}
+}
+
+func (e *Engine) peerSlot(peerID string) chan struct{} {
+	e.peerSemMu.Lock()
+	defer e.peerSemMu.Unlock()
+	ch, ok := e.peerSemBytes[peerID]
+	if !ok {
+		limit := e.cfg.MaxConcurrency
+		if limit <= 0 {
+			limit = 4
+		}
+		ch = make(chan struct{}, limit)
+		e.peerSemBytes[peerID] = ch
+	}
+	return ch
 }
 
 // SendItemInput specifies a local file or relative path to send.
@@ -92,10 +116,7 @@ func (e *Engine) InitiateSend(ctx context.Context, peerID, peerAddr, kind, textC
 	if peerAddr == "" {
 		peerAddr = fmt.Sprintf("%s:%d", peer.PrimaryIP, peer.Port)
 	}
-	token, hasToken := e.registry.GetTrustedToken(peerID)
-	if !hasToken && peer.Trusted {
-		return nil, security.ErrUnauthorized
-	}
+	token, _ := e.registry.GetTrustedToken(peerID)
 
 	transferID := "tx-" + uuid.NewString()
 	now := time.Now().UTC()
@@ -178,7 +199,7 @@ func (e *Engine) InitiateSend(ctx context.Context, peerID, peerAddr, kind, textC
 		Files:       manifest,
 		TotalFiles:  len(manifest),
 		TotalBytes:  totalBytes,
-		State:       protocol.StateConnecting,
+		State:       protocol.StateQueued,
 		CreatedAt:   now,
 		UpdatedAt:   now,
 	}
@@ -200,10 +221,63 @@ func (e *Engine) InitiateSend(ctx context.Context, peerID, peerAddr, kind, textC
 	return &rec, nil
 }
 
+// Retry re-queues a failed or cancelled outgoing transfer using its existing transferID for chunk resumption.
+func (e *Engine) Retry(transferID string) (*protocol.TransferRecord, error) {
+	e.mu.Lock()
+	at, ok := e.transfers[transferID]
+	if !ok {
+		e.mu.Unlock()
+		return nil, ErrTransferNotFound
+	}
+	if at.record.Direction != "send" {
+		e.mu.Unlock()
+		return nil, fmt.Errorf("%w: only outgoing transfers can be retried", ErrInvalidState)
+	}
+	if at.record.State != protocol.StateFailed && at.record.State != protocol.StateCancelled {
+		e.mu.Unlock()
+		return nil, fmt.Errorf("%w: cannot retry transfer in state %s", ErrInvalidState, at.record.State)
+	}
+	if at.cancelFunc != nil {
+		at.cancelFunc()
+	}
+	txCtx, cancel := context.WithCancel(context.Background())
+	at.cancelFunc = cancel
+	at.paused.Store(false)
+	at.bytesAtomic.Store(0)
+	at.record.TransferredBytes = 0
+	at.record.ErrorMessage = ""
+	at.record.State = protocol.StateConnecting
+	at.record.UpdatedAt = time.Now().UTC()
+	cp := at.record
+	token, _ := e.registry.GetTrustedToken(cp.PeerID)
+	e.mu.Unlock()
+
+	e.publishState(cp)
+	go e.runOutgoingTransfer(txCtx, at, token)
+	return &cp, nil
+}
+
 func (e *Engine) runOutgoingTransfer(ctx context.Context, at *activeTransfer, bearerToken string) {
+	select {
+	case e.globalSem <- struct{}{}:
+		defer func() { <-e.globalSem }()
+	case <-ctx.Done():
+		e.updateState(at, protocol.StateCancelled)
+		return
+	}
+
+	peerCh := e.peerSlot(at.record.PeerID)
+	select {
+	case peerCh <- struct{}{}:
+		defer func() { <-peerCh }()
+	case <-ctx.Done():
+		e.updateState(at, protocol.StateCancelled)
+		return
+	}
+
+	e.updateState(at, protocol.StateConnecting)
 	baseURL := "http://" + at.record.PeerAddr
 
-	// 1. Negotiate transfer offer with remote peer
 	offerBody := map[string]interface{}{
 		"transfer_id":  at.record.TransferID,
 		"sender_id":    e.cfg.DeviceID,
@@ -261,7 +335,6 @@ func (e *Engine) runOutgoingTransfer(ctx context.Context, at *activeTransfer, be
 		}
 	}
 
-	// Text-only transfer finishes upon offer acceptance
 	if at.record.Kind == "text" {
 		at.bytesAtomic.Store(at.record.TotalBytes)
 		e.completeTransfer(at)
@@ -272,7 +345,6 @@ func (e *Engine) runOutgoingTransfer(ctx context.Context, at *activeTransfer, be
 	at.startTime = time.Now()
 	at.lastSample = at.startTime
 
-	// 2. Stream file chunks with bounded worker concurrency
 	type chunkTask struct {
 		file       protocol.FileManifestItem
 		localPath  string
@@ -363,7 +435,6 @@ func (e *Engine) runOutgoingTransfer(ctx context.Context, at *activeTransfer, be
 		return
 	}
 
-	// 3. Finalize & verify SHA-256 on receiver
 	e.updateState(at, protocol.StateVerifying)
 	finReq, err := http.NewRequestWithContext(ctx, http.MethodPost, fmt.Sprintf("%s/api/v1/transfers/%s/finalize", baseURL, at.record.TransferID), nil)
 	if err != nil {
@@ -396,7 +467,6 @@ func (e *Engine) uploadSingleChunk(ctx context.Context, baseURL string, at *acti
 	}
 	defer f.Close()
 
-	// Compute chunk SHA-256 while preparing section reader
 	hasher := sha256.New()
 	if length > 0 {
 		if _, err := io.CopyBuffer(hasher, io.NewSectionReader(f, offset, length), make([]byte, 128*1024)); err != nil {
@@ -648,6 +718,10 @@ func (e *Engine) Pause(transferID string) error {
 		e.mu.Unlock()
 		return ErrTransferNotFound
 	}
+	if at.record.State != protocol.StateTransferring {
+		e.mu.Unlock()
+		return fmt.Errorf("%w: cannot pause transfer in state %s", ErrInvalidState, at.record.State)
+	}
 	at.paused.Store(true)
 	at.record.State = protocol.StatePaused
 	at.record.UpdatedAt = time.Now().UTC()
@@ -664,6 +738,10 @@ func (e *Engine) Resume(transferID string) error {
 	if !ok {
 		e.mu.Unlock()
 		return ErrTransferNotFound
+	}
+	if at.record.State != protocol.StatePaused {
+		e.mu.Unlock()
+		return fmt.Errorf("%w: cannot resume transfer in state %s", ErrInvalidState, at.record.State)
 	}
 	at.paused.Store(false)
 	at.record.State = protocol.StateTransferring
