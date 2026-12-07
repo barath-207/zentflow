@@ -25,7 +25,7 @@ type Config struct {
 	MaxConcurrency    int    `json:"max_concurrency"`
 	AutoAcceptTrusted bool   `json:"auto_accept_trusted"`
 	OpenBrowser       bool   `json:"open_browser"`
-	MasterSecret      string `json:"master_secret"`
+	MasterSecret      string `json:"-"`
 }
 
 // DefaultConfig creates a sensible default configuration for the host platform.
@@ -40,8 +40,7 @@ func DefaultConfig(baseDir string) (*Config, error) {
 
 	downloadDir := filepath.Join(baseDir, "downloads")
 	if home, err := os.UserHomeDir(); err == nil && runtime.GOOS == "linux" {
-		dl := filepath.Join(home, "Downloads", "ZentFlow")
-		downloadDir = dl
+		downloadDir = filepath.Join(home, "Downloads", "ZentFlow")
 	}
 
 	if err := os.MkdirAll(baseDir, 0o700); err != nil {
@@ -73,6 +72,12 @@ func DefaultConfig(baseDir string) (*Config, error) {
 			if loaded.DownloadDir == "" {
 				loaded.DownloadDir = downloadDir
 			}
+			if loaded.MasterSecret == "" {
+				secret, sErr := randomHex(32)
+				if sErr == nil {
+					loaded.MasterSecret = secret
+				}
+			}
 			_ = os.MkdirAll(loaded.DownloadDir, 0o755)
 			return &loaded, nil
 		}
@@ -84,9 +89,7 @@ func DefaultConfig(baseDir string) (*Config, error) {
 	}
 
 	platform := runtime.GOOS
-	if platform == "android" {
-		platform = "android"
-	} else if platform == "linux" {
+	if platform != "android" && platform != "linux" {
 		platform = "linux"
 	}
 
@@ -108,10 +111,10 @@ func DefaultConfig(baseDir string) (*Config, error) {
 		DiscoveryPort:     45821,
 		DataDir:           baseDir,
 		DownloadDir:       downloadDir,
-		ChunkSize:         4 * 1024 * 1024, // 4 MiB optimal LAN chunk size
-		BufferSize:        1024 * 1024,     // 1 MiB pooled buffer
+		ChunkSize:         4 * 1024 * 1024,
+		BufferSize:        1024 * 1024,
 		MaxConcurrency:    4,
-		AutoAcceptTrusted: true,
+		AutoAcceptTrusted: false, // Explicit safe default: user opts in to auto-accept per trusted device/session
 		OpenBrowser:       false,
 		MasterSecret:      secret,
 	}
@@ -128,7 +131,38 @@ func (c *Config) Save() error {
 	if err := os.MkdirAll(c.DataDir, 0o700); err != nil {
 		return err
 	}
-	data, err := json.MarshalIndent(c, "", "  ")
+	type diskConfig struct {
+		DeviceID          string `json:"device_id"`
+		DeviceName        string `json:"device_name"`
+		Platform          string `json:"platform"`
+		ListenAddr        string `json:"listen_addr"`
+		Port              int    `json:"port"`
+		DiscoveryPort     int    `json:"discovery_port"`
+		DataDir           string `json:"data_dir"`
+		DownloadDir       string `json:"download_dir"`
+		ChunkSize         int64  `json:"chunk_size"`
+		BufferSize        int    `json:"buffer_size"`
+		MaxConcurrency    int    `json:"max_concurrency"`
+		AutoAcceptTrusted bool   `json:"auto_accept_trusted"`
+		OpenBrowser       bool   `json:"open_browser"`
+		MasterSecret      string `json:"master_secret"`
+	}
+	data, err := json.MarshalIndent(diskConfig{
+		DeviceID:          c.DeviceID,
+		DeviceName:        c.DeviceName,
+		Platform:          c.Platform,
+		ListenAddr:        c.ListenAddr,
+		Port:              c.Port,
+		DiscoveryPort:     c.DiscoveryPort,
+		DataDir:           c.DataDir,
+		DownloadDir:       c.DownloadDir,
+		ChunkSize:         c.ChunkSize,
+		BufferSize:        c.BufferSize,
+		MaxConcurrency:    c.MaxConcurrency,
+		AutoAcceptTrusted: c.AutoAcceptTrusted,
+		OpenBrowser:       c.OpenBrowser,
+		MasterSecret:      c.MasterSecret,
+	}, "", "  ")
 	if err != nil {
 		return err
 	}

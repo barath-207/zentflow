@@ -16,10 +16,12 @@ import (
 var (
 	ErrSessionNotFound = errors.New("pairing session not found")
 	ErrSessionExpired  = errors.New("pairing session expired")
-	ErrInvalidQRToken  = errors.New("invalid or expired QR pairing token")
+	ErrRateLimited     = errors.New("too many pairing attempts; try again later")
 )
 
-// Manager orchestrates short-lived pairing sessions, PIN verification, and QR handshakes.
+const maxPairingAttemptsPerMinute = 10
+
+// Manager orchestrates short-lived pairing sessions, PIN verification with rate-limiting, and QR handshakes.
 type Manager struct {
 	mu          sync.Mutex
 	cfg         *config.Config
@@ -27,6 +29,7 @@ type Manager struct {
 	hub         *events.Hub
 	replay      *security.ReplayGuard
 	sessions    map[string]*protocol.PairingSession
+	attempts    []time.Time
 	qrToken     string
 	qrExpiresAt time.Time
 }
@@ -40,6 +43,22 @@ func NewManager(cfg *config.Config, reg *devices.Registry, hub *events.Hub) *Man
 		replay:   security.NewReplayGuard(3 * time.Minute),
 		sessions: make(map[string]*protocol.PairingSession),
 	}
+}
+
+func (m *Manager) allowAttemptLocked(now time.Time) bool {
+	cutoff := now.Add(-1 * time.Minute)
+	kept := m.attempts[:0]
+	for _, t := range m.attempts {
+		if t.After(cutoff) {
+			kept = append(kept, t)
+		}
+	}
+	m.attempts = kept
+	if len(m.attempts) >= maxPairingAttemptsPerMinute {
+		return false
+	}
+	m.attempts = append(m.attempts, now)
+	return true
 }
 
 // GenerateQRPayload issues a short-lived (5 minute) QR payload with an ephemeral pairing token.
@@ -69,6 +88,15 @@ func (m *Manager) GenerateQRPayload(localAddrs []string) (protocol.QRPairingPayl
 
 // CreateIncomingRequest validates an incoming pairing request and creates an approval session (or auto-approves valid QR token).
 func (m *Manager) CreateIncomingRequest(req protocol.PairingRequest) (*protocol.PairingSession, error) {
+	now := time.Now().UTC()
+
+	m.mu.Lock()
+	if !m.allowAttemptLocked(now) {
+		m.mu.Unlock()
+		return nil, ErrRateLimited
+	}
+	m.mu.Unlock()
+
 	if req.RequesterID == "" || req.RequesterName == "" {
 		return nil, errors.New("requester_id and requester_name are required")
 	}
@@ -81,7 +109,6 @@ func (m *Manager) CreateIncomingRequest(req protocol.PairingRequest) (*protocol.
 		return nil, err
 	}
 
-	now := time.Now().UTC()
 	sess := &protocol.PairingSession{
 		SessionID:     uuid.NewString(),
 		RequesterID:   req.RequesterID,
@@ -95,7 +122,6 @@ func (m *Manager) CreateIncomingRequest(req protocol.PairingRequest) (*protocol.
 		ExpiresAt:     now.Add(2 * time.Minute),
 	}
 
-	// Register peer presence immediately so UI shows requester details.
 	primary := ""
 	if len(req.Addresses) > 0 {
 		primary = req.Addresses[0]
@@ -109,14 +135,12 @@ func (m *Manager) CreateIncomingRequest(req protocol.PairingRequest) (*protocol.
 		Port:       req.Port,
 	})
 
-	// Check if a valid short-lived QR token was presented for zero-tap QR pairing.
 	m.mu.Lock()
 	qrMatch := req.PairingToken != "" &&
 		m.qrToken != "" &&
 		now.Before(m.qrExpiresAt) &&
 		security.ConstantTimeEqual(req.PairingToken, m.qrToken)
 	if qrMatch {
-		// Single-use QR token invalidation after successful pairing.
 		m.qrToken = ""
 	}
 	m.sessions[sess.SessionID] = sess

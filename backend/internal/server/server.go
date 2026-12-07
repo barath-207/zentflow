@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -39,7 +40,7 @@ type Server struct {
 	client    *http.Client
 }
 
-// New constructs an HTTP/WebSocket API server.
+// New constructs an HTTP/WebSocket API server with hardened origin & CORS checks.
 func New(
 	cfg *config.Config,
 	reg *devices.Registry,
@@ -49,7 +50,7 @@ func New(
 	hub *events.Hub,
 	staticFS fs.FS,
 ) *Server {
-	return &Server{
+	s := &Server{
 		cfg:       cfg,
 		registry:  reg,
 		discovery: disc,
@@ -57,11 +58,47 @@ func New(
 		transfer:  tx,
 		hub:       hub,
 		staticFS:  staticFS,
-		upgrader: websocket.Upgrader{
-			CheckOrigin: func(r *http.Request) bool { return true },
-		},
-		client: &http.Client{Timeout: 10 * time.Second},
+		client:    &http.Client{Timeout: 10 * time.Second},
 	}
+	s.upgrader = websocket.Upgrader{
+		CheckOrigin: s.isAllowedOrigin,
+	}
+	return s
+}
+
+func (s *Server) isAllowedOrigin(r *http.Request) bool {
+	origin := r.Header.Get("Origin")
+	if origin == "" {
+		// Non-browser native clients / CLI tools omit Origin
+		return true
+	}
+	return isLocalOrPrivateOrigin(origin)
+}
+
+func isLocalOrPrivateOrigin(origin string) bool {
+	trimmed := strings.TrimSpace(origin)
+	for _, prefix := range []string{"http://", "https://", "capacitor://", "app://"} {
+		if strings.HasPrefix(trimmed, prefix) {
+			trimmed = strings.TrimPrefix(trimmed, prefix)
+			break
+		}
+	}
+	host := trimmed
+	if slashIdx := strings.IndexByte(host, '/'); slashIdx >= 0 {
+		host = host[:slashIdx]
+	}
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	host = strings.Trim(host, "[]")
+	if host == "localhost" || host == "127.0.0.1" || host == "::1" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return false
+	}
+	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast()
 }
 
 // Handler builds the HTTP routing tree.
@@ -97,6 +134,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/transfers/{id}/accept", s.handleAcceptTransfer)
 	mux.HandleFunc("POST /api/v1/transfers/{id}/pause", s.handlePauseTransfer)
 	mux.HandleFunc("POST /api/v1/transfers/{id}/resume", s.handleResumeTransfer)
+	mux.HandleFunc("POST /api/v1/transfers/{id}/retry", s.handleRetryTransfer)
 	mux.HandleFunc("DELETE /api/v1/transfers/{id}", s.handleCancelTransfer)
 	mux.HandleFunc("PUT /api/v1/transfers/{id}/chunks/{fileId}/{chunkIndex}", s.handlePutChunk)
 	mux.HandleFunc("POST /api/v1/transfers/{id}/finalize", s.handleFinalizeTransfer)
@@ -123,7 +161,7 @@ func (s *Server) Handler() http.Handler {
 		})
 	}
 
-	return withCORS(mux)
+	return s.withSecurityHeadersAndCORS(mux)
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
@@ -167,6 +205,7 @@ func (s *Server) handleUpdateSelf(w http.ResponseWriter, r *http.Request) {
 		DeviceName        *string `json:"device_name"`
 		DownloadDir       *string `json:"download_dir"`
 		AutoAcceptTrusted *bool   `json:"auto_accept_trusted"`
+		MaxConcurrency    *int    `json:"max_concurrency"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 16*1024)).Decode(&body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
@@ -185,6 +224,9 @@ func (s *Server) handleUpdateSelf(w http.ResponseWriter, r *http.Request) {
 	}
 	if body.AutoAcceptTrusted != nil {
 		s.cfg.AutoAcceptTrusted = *body.AutoAcceptTrusted
+	}
+	if body.MaxConcurrency != nil && *body.MaxConcurrency >= 1 && *body.MaxConcurrency <= 16 {
+		s.cfg.MaxConcurrency = *body.MaxConcurrency
 	}
 	_ = s.cfg.Save()
 	s.handleGetSelf(w, r)
@@ -281,7 +323,6 @@ func (s *Server) handleListPendingPairing(w http.ResponseWriter, r *http.Request
 	})
 }
 
-// handleInitiatePairing sends an outbound pairing request from the local UI to a remote peer.
 func (s *Server) handleInitiatePairing(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		PeerID       string `json:"peer_id"`
@@ -349,7 +390,6 @@ func (s *Server) handleInitiatePairing(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// If immediately approved (e.g., via QR token), store mutual token immediately.
 	if sess.Status == "approved" && sess.AuthToken != "" {
 		if peer.DeviceID == "" {
 			peer = protocol.DeviceInfo{
@@ -364,7 +404,6 @@ func (s *Server) handleInitiatePairing(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Poll remote session status asynchronously until approved/rejected/expired
 	go s.pollOutboundPairing(targetAddr, peer, sess.SessionID)
 	writeJSON(w, http.StatusAccepted, sess)
 }
@@ -421,7 +460,11 @@ func (s *Server) handleIncomingPairingRequest(w http.ResponseWriter, r *http.Req
 	}
 	sess, err := s.pairing.CreateIncomingRequest(req)
 	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		code := http.StatusBadRequest
+		if err == pairing.ErrRateLimited {
+			code = http.StatusTooManyRequests
+		}
+		writeJSON(w, code, map[string]string{"error": err.Error()})
 		return
 	}
 	status := http.StatusAccepted
@@ -502,7 +545,6 @@ func (s *Server) handleCreateTransfer(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, rec)
 }
 
-// handleBrowserMultipartSend allows browser UI users (drag-and-drop / file input) to spool selected files locally and stream them to a peer.
 func (s *Server) handleBrowserMultipartSend(w http.ResponseWriter, r *http.Request) {
 	mr, err := r.MultipartReader()
 	if err != nil {
@@ -553,7 +595,12 @@ func (s *Server) handleBrowserMultipartSend(w http.ResponseWriter, r *http.Reque
 		if sErr != nil {
 			safeRel = filepath.Base(relPath)
 		}
-		dstPath := filepath.Join(spoolDir, safeRel)
+		dstPath, jErr := security.SafeJoin(spoolDir, safeRel)
+		if jErr != nil {
+			_ = part.Close()
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": jErr.Error()})
+			return
+		}
 		_ = os.MkdirAll(filepath.Dir(dstPath), 0o755)
 		f, fErr := os.OpenFile(dstPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 		if fErr != nil {
@@ -603,6 +650,13 @@ func (s *Server) handleIncomingOffer(w http.ResponseWriter, r *http.Request) {
 	if err := json.NewDecoder(io.LimitReader(r.Body, 2*1024*1024)).Decode(&body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid offer payload"})
 		return
+	}
+
+	for _, f := range body.Files {
+		if _, err := security.SanitizeRelativePath(f.RelativePath); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid relative file path in offer"})
+			return
+		}
 	}
 
 	token := extractBearerToken(r)
@@ -674,6 +728,16 @@ func (s *Server) handleResumeTransfer(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, rec)
 }
 
+func (s *Server) handleRetryTransfer(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	rec, err := s.transfer.Retry(id)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, rec)
+}
+
 func (s *Server) handleCancelTransfer(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	if err := s.transfer.Cancel(id); err != nil {
@@ -698,8 +762,8 @@ func (s *Server) handlePutChunk(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	length, err := strconv.ParseInt(r.URL.Query().Get("length"), 10, 64)
-	if err != nil || length < 0 {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid length"})
+	if err != nil || length < 0 || length > s.cfg.ChunkSize*2 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid or oversized chunk length"})
 		return
 	}
 	chunkSHA := r.URL.Query().Get("sha256")
@@ -733,7 +797,6 @@ func (s *Server) handleEventsWS(w http.ResponseWriter, r *http.Request) {
 		_ = conn.Close()
 	}()
 
-	// Send initial state snapshot immediately on connect
 	_ = conn.WriteJSON(protocol.EventMessage{
 		Type:      "state.snapshot",
 		Timestamp: time.Now().UTC(),
@@ -792,9 +855,17 @@ func writeJSON(w http.ResponseWriter, code int, v interface{}) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
-func withCORS(next http.Handler) http.Handler {
+func (s *Server) withSecurityHeadersAndCORS(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Access-Control-Allow-Origin", "*")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+
+		origin := r.Header.Get("Origin")
+		if origin != "" && isLocalOrPrivateOrigin(origin) {
+			w.Header().Set("Access-Control-Allow-Origin", origin)
+			w.Header().Set("Vary", "Origin")
+		}
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PATCH, PUT, DELETE, OPTIONS")
 		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
 		if r.Method == http.MethodOptions {
