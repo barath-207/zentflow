@@ -165,10 +165,10 @@ func StatusJSON() string {
 		return `{"running":false}`
 	}
 	b, _ := json.Marshal(map[string]interface{}{
-		"running": true,
-		"device_id": node.cfg.DeviceID,
+		"running":     true,
+		"device_id":   node.cfg.DeviceID,
 		"device_name": node.cfg.DeviceName,
-		"port": node.cfg.Port,
+		"port":        node.cfg.Port,
 	})
 	return string(b)
 }
