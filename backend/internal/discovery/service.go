@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"os"
 	"sync"
 	"time"
 
@@ -125,6 +126,13 @@ func LocalIPv4Addresses() []string {
 					addrs = append(addrs, str)
 				}
 			}
+		}
+	}
+	// Android may not expose its Wi-Fi interface through net.Interfaces.
+	if nativeIP := net.ParseIP(os.Getenv("ZENTFLOW_LOCAL_IPV4")).To4(); nativeIP != nil {
+		str := nativeIP.String()
+		if _, ok := seen[str]; !ok {
+			addrs = append(addrs, str)
 		}
 	}
 	return addrs
