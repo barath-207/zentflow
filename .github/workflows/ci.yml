@@ -90,6 +90,7 @@ jobs:
       - name: Generate Android Go library
         working-directory: backend
         run: |
+          mkdir -p ../android/app/libs
           gomobile init
           gomobile bind -v -target=android -androidapi 26 -javapkg=com.zentflow.bridge -o ../android/app/libs/zentflow.aar ./mobile
       - uses: gradle/actions/setup-gradle@v4
