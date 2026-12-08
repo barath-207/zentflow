@@ -18,3 +18,42 @@ body {
 code, pre, .font-mono {
   font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
+
+/* Keep the mobile WebView inside the device viewport. Long peer errors and
+   transfer identifiers must wrap instead of widening the entire page. */
+html,
+body,
+#root {
+  width: 100%;
+  min-width: 0;
+  min-height: 100%;
+  overflow-x: clip;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+pre,
+code,
+.font-mono {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+main,
+section,
+article,
+form {
+  min-width: 0;
+  max-width: 100%;
+}
+
+img,
+svg,
+video,
+canvas {
+  max-width: 100%;
+}
