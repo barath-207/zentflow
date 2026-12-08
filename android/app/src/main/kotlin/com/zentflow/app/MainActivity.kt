@@ -3,45 +3,44 @@ package com.zentflow.app
 import android.annotation.SuppressLint
 import android.content.Intent
 import android.net.ConnectivityManager
-import android.net.LinkProperties
-import android.net.Network
-import android.net.NetworkCapabilities
-import android.net.NetworkRequest
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.view.Gravity
+import android.view.View
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.Button
+import android.widget.LinearLayout
+import android.widget.TextView
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
+import java.util.concurrent.Executors
 
 class MainActivity : AppCompatActivity() {
-
     private lateinit var webView: WebView
+    private lateinit var statusView: TextView
+    private lateinit var retryButton: Button
+    private lateinit var loadingLayout: LinearLayout
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
-    private var connectivityManager: ConnectivityManager? = null
-    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private val startupExecutor = Executors.newSingleThreadExecutor()
 
     private val safFilePicker = registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
-        val cb = filePathCallback
+        val callback = filePathCallback
         filePathCallback = null
-        if (cb != null) {
-            cb.onReceiveValue(uris.toTypedArray())
-        }
+        callback?.onReceiveValue(uris.toTypedArray())
     }
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-
-        startTransferForegroundService()
-        registerNetworkMonitor()
-
         val dataDir = File(filesDir, "zentflow").apply { mkdirs() }
         val downloadDir = File(getExternalFilesDir(android.os.Environment.DIRECTORY_DOWNLOADS), "ZentFlow").apply { mkdirs() }
 
@@ -53,79 +52,96 @@ class MainActivity : AppCompatActivity() {
             settings.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
             webViewClient = WebViewClient()
             webChromeClient = object : WebChromeClient() {
-                override fun onShowFileChooser(
-                    webView: WebView?,
-                    filePathCallback: ValueCallback<Array<Uri>>?,
-                    fileChooserParams: FileChooserParams?
-                ): Boolean {
-                    this@MainActivity.filePathCallback?.onReceiveValue(null)
-                    this@MainActivity.filePathCallback = filePathCallback
-                    return try {
-                        safFilePicker.launch(arrayOf("*/*"))
-                        true
-                    } catch (_: Exception) {
-                        this@MainActivity.filePathCallback = null
-                        false
-                    }
+                override fun onShowFileChooser(view: WebView?, callback: ValueCallback<Array<Uri>>?, params: FileChooserParams?): Boolean {
+                    filePathCallback?.onReceiveValue(null)
+                    filePathCallback = callback
+                    return try { safFilePicker.launch(arrayOf("*/*")); true }
+                    catch (_: Exception) { filePathCallback = null; false }
                 }
             }
             addJavascriptInterface(NativeStorageBridge(this@MainActivity, dataDir, downloadDir), "ZentFlowAndroid")
+            visibility = View.GONE
         }
 
-        setContentView(webView)
-        val startUrl = savedInstanceState?.getString("current_url") ?: "http://127.0.0.1:45820/"
-        webView.loadUrl(startUrl)
+        statusView = TextView(this).apply {
+            text = "Starting ZentFlow engine…"
+            textSize = 16f
+            setTextColor(0xFFFFFFFF.toInt())
+            gravity = Gravity.CENTER
+        }
+        retryButton = Button(this).apply {
+            text = "Retry"
+            setOnClickListener { startEngineAndLoad() }
+        }
+        loadingLayout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setPadding(32, 32, 32, 32)
+            setBackgroundColor(0xFF09090B.toInt())
+            addView(statusView)
+            addView(retryButton)
+        }
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(0xFF09090B.toInt())
+            addView(loadingLayout, LinearLayout.LayoutParams(-1, -1))
+            addView(webView, LinearLayout.LayoutParams(-1, -1))
+        }
+        setContentView(root)
+        startTransferForegroundService()
+        startEngineAndLoad()
     }
 
     private fun startTransferForegroundService() {
         val intent = Intent(this, ZentFlowService::class.java)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            ContextCompat.startForegroundService(this, intent)
-        } else {
-            startService(intent)
-        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) ContextCompat.startForegroundService(this, intent)
+        else startService(intent)
     }
 
-    private fun registerNetworkMonitor() {
-        val cm = getSystemService(ConnectivityManager::class.java) ?: return
-        connectivityManager = cm
-        val cb = object : ConnectivityManager.NetworkCallback() {
-            override fun onAvailable(network: Network) {
-                runOnUiThread {
-                    webView.evaluateJavascript("window.dispatchEvent(new Event('zentflow-network-ready'));", null)
+    private fun startEngineAndLoad() {
+        retryButton.isEnabled = false
+        statusView.text = "Starting local transfer server…"
+        loadingLayout.visibility = View.VISIBLE
+        webView.visibility = View.GONE
+        startupExecutor.execute {
+            val deadline = System.currentTimeMillis() + 45_000
+            var lastError = "The embedded Go server has not responded yet."
+            while (!isFinishing && System.currentTimeMillis() < deadline) {
+                try {
+                    val connection = URL("http://127.0.0.1:45820/api/v1/health").openConnection() as HttpURLConnection
+                    connection.connectTimeout = 1200
+                    connection.readTimeout = 1200
+                    connection.requestMethod = "GET"
+                    val code = connection.responseCode
+                    connection.disconnect()
+                    if (code == 200) {
+                        runOnUiThread {
+                            if (!isFinishing) {
+                                loadingLayout.visibility = View.GONE
+                                webView.visibility = View.VISIBLE
+                                webView.loadUrl("http://127.0.0.1:45820/")
+                            }
+                        }
+                        return@execute
+                    }
+                    lastError = "Server responded with HTTP $code."
+                } catch (error: Exception) {
+                    lastError = error.message ?: error.javaClass.simpleName
+                }
+                Thread.sleep(500)
+            }
+            runOnUiThread {
+                if (!isFinishing) {
+                    statusView.text = "ZentFlow could not start. $lastError"
+                    retryButton.isEnabled = true
                 }
             }
-
-            override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
-                runOnUiThread {
-                    webView.evaluateJavascript("window.dispatchEvent(new Event('zentflow-network-changed'));", null)
-                }
-            }
-        }
-        networkCallback = cb
-        val req = NetworkRequest.Builder()
-            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-            .build()
-        cm.registerNetworkCallback(req, cb)
-    }
-
-    override fun onSaveInstanceState(outState: Bundle) {
-        super.onSaveInstanceState(outState)
-        if (::webView.isInitialized) {
-            outState.putString("current_url", webView.url ?: "http://127.0.0.1:45820/")
         }
     }
 
     override fun onDestroy() {
-        networkCallback?.let { cb ->
-            try {
-                connectivityManager?.unregisterNetworkCallback(cb)
-            } catch (_: Exception) {
-            }
-        }
-        if (::webView.isInitialized) {
-            webView.destroy()
-        }
+        startupExecutor.shutdownNow()
+        if (::webView.isInitialized) webView.destroy()
         super.onDestroy()
     }
 }
@@ -136,14 +152,9 @@ class NativeStorageBridge(
     private val downloadDir: File
 ) {
     @android.webkit.JavascriptInterface
-    fun getPathsJson(): String {
-        return """{"dataDir":"${dataDir.absolutePath}","downloadDir":"${downloadDir.absolutePath}","platform":"android"}"""
-    }
+    fun getPathsJson(): String =
+        """{"dataDir":"${dataDir.absolutePath}","downloadDir":"${downloadDir.absolutePath}","platform":"android"}"""
 
     @android.webkit.JavascriptInterface
-    fun openDocumentPicker() {
-        activity.runOnUiThread {
-            // Triggered via file chooser or SAF intent
-        }
-    }
+    fun openDocumentPicker() { activity.runOnUiThread { } }
 }
