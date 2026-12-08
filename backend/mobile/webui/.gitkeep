@@ -1,0 +1,1 @@
+Placeholder for the Android-embedded frontend bundle. CI replaces this directory's contents with frontend/dist before gomobile binding.
