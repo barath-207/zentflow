@@ -19,6 +19,8 @@ import android.widget.TextView
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
@@ -86,6 +88,14 @@ class MainActivity : AppCompatActivity() {
             setBackgroundColor(0xFF09090B.toInt())
             addView(loadingLayout, LinearLayout.LayoutParams(-1, -1))
             addView(webView, LinearLayout.LayoutParams(-1, -1))
+        }
+        // Android 15+ edge-to-edge can place WebView content underneath the
+        // status/navigation bars. Apply only system-bar insets to the root;
+        // the web UI itself and its styling remain unchanged.
+        ViewCompat.setOnApplyWindowInsetsListener(root) { view, windowInsets ->
+            val systemBars = windowInsets.getInsets(WindowInsetsCompat.Type.systemBars())
+            view.setPadding(systemBars.left, systemBars.top, systemBars.right, systemBars.bottom)
+            windowInsets
         }
         setContentView(root)
         startTransferForegroundService()
