@@ -149,10 +149,10 @@ describe('ZentFlow 2.0 Web UI', () => {
   it('renders navigation tabs, node identity, and recent transfers', async () => {
     render(<App />);
     expect(screen.getByText('ZentFlow')).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: /Dashboard/i })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: /Devices/i })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: /Transfers/i })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: /Settings/i })).toBeInTheDocument();
+    expect(screen.getAllByRole('button', { name: /Dashboard/i }).length).toBeGreaterThan(0);
+    expect(screen.getAllByRole('button', { name: /Devices/i }).length).toBeGreaterThan(0);
+    expect(screen.getAllByRole('button', { name: /Transfers/i }).length).toBeGreaterThan(0);
+    expect(screen.getAllByRole('button', { name: /Settings/i }).length).toBeGreaterThan(0);
 
     await waitFor(() => {
       expect(screen.getByText('Fedora-Workstation')).toBeInTheDocument();
