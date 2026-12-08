@@ -12,6 +12,8 @@
     <application
         android:allowBackup="false"
         android:usesCleartextTraffic="true"
+        android:icon="@drawable/ic_zentflow"
+        android:roundIcon="@drawable/ic_zentflow"
         android:label="@string/app_name"
         android:supportsRtl="true"
         android:theme="@style/Theme.ZentFlow">
