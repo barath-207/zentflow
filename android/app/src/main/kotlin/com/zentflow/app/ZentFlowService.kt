@@ -26,6 +26,7 @@ class ZentFlowService : Service() {
             try {
                 val dataDir = File(filesDir, "zentflow").apply { mkdirs() }
                 val downloads = File(getExternalFilesDir(android.os.Environment.DIRECTORY_DOWNLOADS), "ZentFlow").apply { mkdirs() }
+                Mobile.setLocalAddress(getWifiIpv4Address())
                 Mobile.startNode(dataDir.absolutePath, downloads.absolutePath, Build.MODEL ?: "Android", 45820)
                 updateNotification("ZentFlow is ready for transfers")
             } catch (error: Throwable) {
@@ -49,6 +50,19 @@ class ZentFlowService : Service() {
     private fun updateNotification(message: String) {
         val manager = getSystemService(NotificationManager::class.java)
         manager?.notify(NOTIFICATION_ID, buildNotification(message))
+    }
+
+    @Suppress("DEPRECATION")
+    private fun getWifiIpv4Address(): String {
+        val wifi = applicationContext.getSystemService(WifiManager::class.java) ?: return ""
+        val address = wifi.connectionInfo?.ipAddress ?: 0
+        if (address == 0) return ""
+        return listOf(
+            address and 0xff,
+            (address shr 8) and 0xff,
+            (address shr 16) and 0xff,
+            (address shr 24) and 0xff
+        ).joinToString(".")
     }
 
     private fun acquireMulticastLock() {
