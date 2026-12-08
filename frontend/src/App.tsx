@@ -570,7 +570,7 @@ export default function App() {
             </span>
           </div>
 
-          <nav aria-label="Primary Navigation" className="flex items-center gap-1 overflow-x-auto">
+          <nav aria-label="Primary Navigation" className="hidden md:flex items-center gap-1 overflow-x-auto">
             {(
               [
                 { id: 'dashboard', label: 'Dashboard', icon: Activity },
@@ -621,6 +621,32 @@ export default function App() {
           </div>
         </div>
       </header>
+
+      {/* Mobile bottom navigation */}
+      <nav aria-label="Mobile navigation" className="md:hidden fixed bottom-0 inset-x-0 z-40 border-t border-[#27272a] bg-[#09090b]/95 backdrop-blur-md pb-[env(safe-area-inset-bottom)]">
+        <div className="grid grid-cols-4 h-16">
+          {([
+            { id: 'dashboard', label: 'Home', icon: Activity },
+            { id: 'devices', label: 'Devices', icon: Wifi },
+            { id: 'transfers', label: 'Transfer', icon: Upload },
+            { id: 'settings', label: 'Settings', icon: SettingsIcon },
+          ] as const).map(({ id, label, icon: Icon }) => {
+            const selected = activeTab === id;
+            return (
+              <button
+                key={id}
+                type="button"
+                onClick={() => setActiveTab(id)}
+                aria-current={selected ? 'page' : undefined}
+                className={`flex flex-col items-center justify-center gap-1 text-[10px] font-medium transition-colors ${selected ? 'text-white' : 'text-[#71717a]'}`}
+              >
+                <Icon className={`w-5 h-5 ${selected ? 'text-[#3b82f6]' : ''}`} />
+                <span>{label}</span>
+              </button>
+            );
+          })}
+        </div>
+      </nav>
 
       {/* Alerts & Incoming Pairing Banners */}
       <div className="max-w-7xl w-full mx-auto px-4 sm:px-6 pt-4 space-y-2">
@@ -681,7 +707,7 @@ export default function App() {
       </div>
 
       {/* Main Content */}
-      <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 py-6">
+      <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 py-6 pb-24 md:pb-6">
         {activeTab === 'dashboard' && (
           <div className="space-y-6">
             {/* Hero Identity + KPI Strip */}
