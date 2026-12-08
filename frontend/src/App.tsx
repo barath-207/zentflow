@@ -67,14 +67,14 @@ export interface PairingSession {
 }
 
 export interface QRPairingPayload {
-  protocol_version: string;
-  device_id: string;
-  device_name: string;
+  v: string;
+  id: string;
+  name: string;
   platform: string;
-  addresses: string[];
+  addrs: string[];
   port: number;
-  pairing_token: string;
-  expires_at_unix: number;
+  token: string;
+  exp: number;
 }
 
 export interface FileManifestItem {
@@ -351,14 +351,14 @@ export default function App() {
     e.preventDefault();
     try {
       const parsed: QRPairingPayload = JSON.parse(qrInputRaw.trim());
-      const addr = parsed.addresses?.[0] ? `${parsed.addresses[0]}:${parsed.port || 45820}` : '';
+      const addr = parsed.addrs?.[0] ? `${parsed.addrs[0]}:${parsed.port || 45820}` : '';
       const res = await fetch(`${apiBase}/api/v1/pairing/initiate`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          peer_id: parsed.device_id,
+          peer_id: parsed.id,
           peer_addr: addr,
-          pairing_token: parsed.pairing_token,
+          pairing_token: parsed.token,
         }),
       });
       const data = await res.json();
@@ -367,7 +367,7 @@ export default function App() {
         return;
       }
       setQrInputRaw('');
-      notifySuccess(`Paired via QR token with ${parsed.device_name || parsed.device_id}`);
+      notifySuccess(`Paired via QR token with ${parsed.name || parsed.id}`);
       refreshAll();
     } catch {
       notifyError('Invalid QR payload JSON');
