@@ -2,8 +2,10 @@ package mobile
 
 import (
 	"context"
+	"embed"
 	"encoding/json"
 	"fmt"
+	"io/fs"
 	"net"
 	"net/http"
 	"os"
@@ -21,6 +23,9 @@ import (
 	"github.com/barath-207/zentflow/backend/internal/transfer"
 )
 
+//go:embed all:webui
+var embeddedWebUI embed.FS
+
 // MobileNode owns the embedded Go engine lifecycle for Android.
 type MobileNode struct {
 	mu        sync.Mutex
@@ -37,7 +42,7 @@ var (
 	globalNode *MobileNode
 )
 
-// StartNode starts the same HTTP API and transfer engine used by the desktop binary.
+// StartNode starts the HTTP API, LAN discovery, transfer engine, and embedded web UI.
 func StartNode(dataDir, downloadDir, deviceName string, port int) (string, error) {
 	globalMu.Lock()
 	defer globalMu.Unlock()
@@ -53,6 +58,9 @@ func StartNode(dataDir, downloadDir, deviceName string, port int) (string, error
 		return "", err
 	}
 	cfg.Platform = "android"
+	if cfg.ListenAddr == "" {
+		cfg.ListenAddr = "0.0.0.0"
+	}
 	if deviceName != "" {
 		cfg.DeviceName = deviceName
 	}
@@ -85,7 +93,13 @@ func StartNode(dataDir, downloadDir, deviceName string, port int) (string, error
 		return "", fmt.Errorf("start discovery: %w", err)
 	}
 
-	srv := server.New(cfg, reg, disc, pair, tx, hub, nil)
+	staticFS, err := fs.Sub(embeddedWebUI, "webui")
+	if err != nil {
+		disc.Stop()
+		cancel()
+		return "", fmt.Errorf("load embedded web UI: %w", err)
+	}
+	srv := server.New(cfg, reg, disc, pair, tx, hub, staticFS)
 	addr := fmt.Sprintf("%s:%d", cfg.ListenAddr, cfg.Port)
 	listener, err := net.Listen("tcp", addr)
 	if err != nil {
@@ -93,18 +107,8 @@ func StartNode(dataDir, downloadDir, deviceName string, port int) (string, error
 		cancel()
 		return "", fmt.Errorf("listen on %s: %w", addr, err)
 	}
-	httpServer := &http.Server{
-		Handler:           srv.Handler(),
-		ReadHeaderTimeout: 10 * time.Second,
-	}
-	node := &MobileNode{
-		running:   true,
-		cancel:    cancel,
-		cfg:       cfg,
-		http:      httpServer,
-		listener:  listener,
-		discovery: disc,
-	}
+	httpServer := &http.Server{Handler: srv.Handler(), ReadHeaderTimeout: 10 * time.Second}
+	node := &MobileNode{running: true, cancel: cancel, cfg: cfg, http: httpServer, listener: listener, discovery: disc}
 	globalNode = node
 	go func() {
 		if serveErr := httpServer.Serve(listener); serveErr != nil && serveErr != http.ErrServerClosed {
@@ -165,10 +169,8 @@ func StatusJSON() string {
 		return `{"running":false}`
 	}
 	b, _ := json.Marshal(map[string]interface{}{
-		"running":     true,
-		"device_id":   node.cfg.DeviceID,
-		"device_name": node.cfg.DeviceName,
-		"port":        node.cfg.Port,
+		"running": true, "device_id": node.cfg.DeviceID,
+		"device_name": node.cfg.DeviceName, "port": node.cfg.Port,
 	})
 	return string(b)
 }
