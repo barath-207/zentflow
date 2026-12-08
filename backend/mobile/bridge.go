@@ -45,7 +45,12 @@ var (
 // SetLocalAddress supplies Android's Wi-Fi interface address to LAN discovery.
 // Android may hide the Wi-Fi interface from Go's net.Interfaces enumeration.
 func SetLocalAddress(ip string) {
-	ip = net.ParseIP(ip).To4String()
+	parsed := net.ParseIP(ip)
+	if parsed == nil || parsed.To4() == nil {
+		_ = os.Unsetenv("ZENTFLOW_LOCAL_IPV4")
+		return
+	}
+	ip = parsed.To4().String()
 	if ip == "" || ip == "0.0.0.0" {
 		_ = os.Unsetenv("ZENTFLOW_LOCAL_IPV4")
 		return
