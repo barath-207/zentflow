@@ -79,6 +79,9 @@ jobs:
           npm run build
           mkdir -p ../backend/mobile/webui
           cp -a dist/. ../backend/mobile/webui/
+      - name: Add gomobile binding tool to module
+        working-directory: backend
+        run: go get -tool golang.org/x/mobile/cmd/gobind@latest
       - name: Install gomobile
         run: |
           go install golang.org/x/mobile/cmd/gomobile@latest
