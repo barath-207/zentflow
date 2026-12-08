@@ -9,7 +9,7 @@ import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
-import com.zentflow.bridge.Mobile
+import com.zentflow.bridge.mobile.Mobile
 import java.io.File
 import java.util.concurrent.Executors
 
