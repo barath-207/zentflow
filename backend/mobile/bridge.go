@@ -42,6 +42,17 @@ var (
 	globalNode *MobileNode
 )
 
+// SetLocalAddress supplies Android's Wi-Fi interface address to LAN discovery.
+// Android may hide the Wi-Fi interface from Go's net.Interfaces enumeration.
+func SetLocalAddress(ip string) {
+	ip = net.ParseIP(ip).To4String()
+	if ip == "" || ip == "0.0.0.0" {
+		_ = os.Unsetenv("ZENTFLOW_LOCAL_IPV4")
+		return
+	}
+	_ = os.Setenv("ZENTFLOW_LOCAL_IPV4", ip)
+}
+
 // StartNode starts the HTTP API, LAN discovery, transfer engine, and embedded web UI.
 func StartNode(dataDir, downloadDir, deviceName string, port int) (string, error) {
 	globalMu.Lock()
