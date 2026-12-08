@@ -55,17 +55,40 @@ jobs:
       - run: npm run build
 
   android:
-    name: Android debug APK
+    name: Android runtime APK
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: backend/go.mod
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
       - uses: android-actions/setup-android@v3
         with:
-          packages: 'platform-tools platforms;android-35 build-tools;35.0.0'
+          packages: 'platform-tools platforms;android-35 build-tools;35.0.0 ndk;27.2.12479018'
+      - name: Build frontend for embedded Android UI
+        run: |
+          cd frontend
+          npm install --no-audit --no-fund
+          npm run build
+          mkdir -p ../backend/mobile/webui
+          cp -a dist/. ../backend/mobile/webui/
+      - name: Install gomobile
+        run: |
+          go install golang.org/x/mobile/cmd/gomobile@latest
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
+      - name: Generate Android Go library
+        working-directory: backend
+        run: |
+          gomobile init
+          gomobile bind -v -target=android -androidapi 26 -javapkg=com.zentflow.bridge -o ../android/app/libs/zentflow.aar ./mobile
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
@@ -74,7 +97,7 @@ jobs:
         run: gradle --no-daemon assembleDebug
       - uses: actions/upload-artifact@v4
         with:
-          name: zentflow-android-debug
+          name: zentflow-android-runtime-debug
           path: android/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
 
@@ -90,7 +113,7 @@ jobs:
         with:
           node-version: 22
       - name: Build Linux artifacts
-        run: bash scripts/build-linux.sh 2.0.0 dist
+        run: bash scripts/build-linux.sh 2.0.1 dist
       - uses: actions/upload-artifact@v4
         with:
           name: zentflow-linux
